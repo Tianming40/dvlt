@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Token BA v2: write the RoMa reprojection residual into DVLT's TOKENS inside the loop (frozen DVLT, no training).
+
+Differences to v1 (token_ba.py) - ONLY the energy and the camera; update rule, step size, schedule are unchanged:
+  camera  : per inner iteration, from the CURRENT rays, the same fit as explicit_ba.py: DLT -> RQ, shared intrinsics
+            K = median over frames, centre c_b = mean ray origin of b; DETACHED, kept fixed for gradient + acceptance test.
+  residual: X = o_a + d_a v_a (DVLT rays of the SOURCE frame, differentiable) ; q = R_b^T (X - c_b) ;
+            u_hat = K pi(q) ; r = u_hat - u   (target = RoMa observation itself, as in explicit_ba.py)
+  validity: matches with q_z <= tau (behind / too close to camera b) are EXCLUDED (no clamp-blow-up); E = mean Huber over
+            the valid matches only; the excluded count is logged.
+  accept  : same batch, same cameras: E1 < E0 AND excluded count not increased (no "pushing points behind the camera").
+  check   : finite-difference gradient check at the first injection (random and gradient direction), logged.
+
+Schedule: original DVLT schedule (K16 / K64). From loop step --start on, at every step k:
+  z <- DVLT step k(z) -> decode, snapshot 'before'
+  repeat --inner times: cameras from current rays; g = dE/dz through the decoder (dE/d depth, rays first, then frame
+       chunks through the decoder); z_try = z - eta |z| g/|g|; accept (see above), else halve eta (<= --tries)
+  -> decode, snapshot 'after'.   --start K = inject only after the last loop step (no loop afterwards).
+Modes: none (only snapshots) | roma | gtm (same points, target = GT projection) | random (random direction, fixed
+relative step --eta-random, no acceptance test).
+  python reproj_loop/token_ba_v2.py --K 16 --modes none roma gtm random       -> out/reproj_loop/token_ba_v2/K16/
+  python reproj_loop/token_ba_v2.py --K 16 --modes roma --start 16 --tag _start16
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from reproj_loop.energy_check import fit_cameras, SC, W, H, DEV, Probe, load_sequence, preprocess_images, DataField, sim3_ate  # noqa: E402
+from reproj_loop.explicit_ba import load_matches, huber, rq_cameras  # noqa: E402
+
+S = 27
+
+
+@torch.no_grad()
+def cameras(rays):
+    """rays (S,H,W,6) -> (k (4,) shared fx fy cx cy, R (S,3,3) c2w, c (S,3)), fit error px, front fraction per frame"""
+    A, c, fe, _ = fit_cameras(rays)
+    k4, R = rq_cameras(A)
+    k = k4.median(0).values
+    # sanity: every frame's own rays must point in front of its fitted camera
+    zc = torch.einsum("sji,snj->sni", R, rays[..., :3].reshape(S, -1, 3)[:, ::97])[..., 2]
+    front = (zc > 0).float().mean(1)
+    return (k, R, c.float()), fe, front
+
+
+class Scene:
+    def __init__(self, tau):
+        M, self.npair = load_matches()
+        has = torch.isfinite(M["ug"]).all(-1)
+        self.M, self.tau = M, tau
+        self.train = ((~M["held"]) & has).nonzero()[:, 0]
+        self.test = (M["held"] & has).nonzero()[:, 0]
+        self.nsrc = torch.zeros(S * H * W, device=DEV).index_add_(0, M["src"][self.train], torch.ones(len(self.train), device=DEV)).reshape(S, H, W)
+        z = np.load(f"{SC}/gt.npz"); meta = np.load(f"{SC}/roma/meta.npz")
+        c2w = torch.from_numpy(meta["c2w"]).double(); self.c2w = (torch.linalg.inv(c2w[0])[None] @ c2w).float().to(DEV)
+        self.gd = F.interpolate(torch.from_numpy(z["depth"])[:, None].to(DEV), size=(H, W), mode="nearest")[:, 0]
+        self.valid = self.gd > 0
+
+    def residual(self, d, rays, cam, sel, obs):
+        """d (S,H,W), rays (S,H,W,6) (may require grad), cam detached; sel: match indices -> r (n,2) px, valid (n,)"""
+        k, R, c = cam
+        M = self.M
+        src, tgt = M["src"][sel], M["tgt"][sel]
+        X = (rays[..., 3:] + rays[..., :3] * d[..., None]).reshape(-1, 3)[src]
+        q = torch.einsum("nji,nj->ni", R[tgt], X - c[tgt])                  # R_b^T (X - c_b)
+        valid = q[:, 2] > self.tau
+        qz = q[:, 2].clamp_min(self.tau)                                      # only keeps excluded entries finite
+        uh = torch.stack([k[0] * q[:, 0] / qz + k[2], k[1] * q[:, 1] / qz + k[3]], -1)
+        return uh - M[obs][sel], valid
+
+    def energy(self, d, rays, cam, sel, obs):
+        r, valid = self.residual(d, rays, cam, sel, obs)
+        e = huber(r, self.M["W"][sel])
+        return e[valid].mean(), int((~valid).sum())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--K", type=int, default=16)
+    ap.add_argument("--modes", nargs="+", default=["none", "roma", "gtm", "random"])
+    ap.add_argument("--start", type=int, default=4)
+    ap.add_argument("--inner", type=int, default=5)
+    ap.add_argument("--eta", type=float, default=0.01, help="initial relative step |dz| / |z|")
+    ap.add_argument("--tries", type=int, default=5)
+    ap.add_argument("--eta-random", type=float, default=0.005)
+    ap.add_argument("--batch", type=int, default=1_000_000)
+    ap.add_argument("--tau", type=float, default=0.01, help="matches with q_z <= tau (scene units) are excluded")
+    ap.add_argument("--chunk", type=int, default=3, help="frames per decoder backward chunk")
+    ap.add_argument("--save-maps", type=int, nargs="*", default=[4, 8, 16])
+    ap.add_argument("--out", default=f"{ROOT}/out/reproj_loop/token_ba_v2")
+    ap.add_argument("--tag", default="")
+    a = ap.parse_args()
+    out = f"{a.out}/K{a.K}{a.tag}"
+    os.makedirs(out, exist_ok=True)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    sc = Scene(a.tau)
+    print(f"{sc.npair} directed pairs | train {len(sc.train) / 1e6:.1f}M, held-out {len(sc.test) / 1e6:.1f}M matches | pixels with a training match "
+          f"{float((sc.nsrc > 0).float().mean()):.0%} | tau {a.tau}", flush=True)
+    P = Probe("nvidia/dvlt", max_frames=S)
+    for p in P.m.parameters():
+        p.requires_grad_(False)
+    frames = load_sequence(f"{SC}/probe_input")[1][:S]
+    images = preprocess_images(frames, img_size=P.img_size, patch_size=14, device=P.acc.device)[DataField.IMAGES]
+
+    def decode(x, rope):
+        ds, rs = [], []
+        for j in range(0, S, 4):
+            pr = P.m._decode(x[j:j + 4], H, W, 1, len(x[j:j + 4]), rope[j:j + 4])
+            ds.append(pr["depth"][0, ..., 0].float()); rs.append(pr["rays"][0].float())
+        return torch.cat(ds), torch.cat(rs)
+
+    def grad_tokens(x, rope, d, rays, cam, sel, obs):
+        """dE/dx exactly, without holding the decoder graph of all frames"""
+        dl = d.detach().requires_grad_(True); rl = rays.detach().requires_grad_(True)
+        E, nex = sc.energy(dl, rl, cam, sel, obs)
+        gd, gr = torch.autograd.grad(E, (dl, rl))
+        g = torch.zeros_like(x)
+        for j in range(0, S, a.chunk):
+            xc = x[j:j + a.chunk].detach().requires_grad_(True)
+            with torch.enable_grad():
+                pr = P.m._decode(xc, H, W, 1, len(xc), rope[j:j + a.chunk])
+                s = (pr["depth"][0, ..., 0].float() * gd[j:j + a.chunk]).sum() + (pr["rays"][0].float() * gr[j:j + a.chunk]).sum()
+                g[j:j + a.chunk] = torch.autograd.grad(s, xc)[0]
+        return float(E), nex, g
+
+    @torch.no_grad()
+    def grad_check(x, rope, cam, sel, obs, g):
+        """central finite differences of E along a random and along the gradient direction vs <g, delta>"""
+        rec = {}
+        gen = torch.Generator(device=x.device).manual_seed(1)
+        dirs = {"random": torch.randn(x.shape, device=x.device, generator=gen), "gradient": g.clone()}
+        for n, dl in dirs.items():
+            dl = dl / dl.norm()
+            ana = float((g * dl).sum())
+            for rel in (1e-3, 1e-4):
+                h = rel * float(x.norm())
+                Ep = sc.energy(*decode(x + h * dl, rope), cam, sel, obs)[0]
+                Em = sc.energy(*decode(x - h * dl, rope), cam, sel, obs)[0]
+                rec[f"{n}_h{rel:g}"] = dict(fd=float((Ep - Em) / (2 * h)), analytic=ana)
+        return rec
+
+    @torch.no_grad()
+    def snapshot(x, d, rays):
+        cam, fe, front = cameras(rays)
+        o = {}
+        for n, sel in (("train", sc.train), ("test", sc.test)):
+            sb = sel[torch.randperm(len(sel), device=DEV)[:1_000_000]]
+            r, v = sc.residual(d, rays, cam, sb, "u")
+            o[f"{n}_E"] = float(huber(r[v], sc.M["W"][sb][v]).mean()); o[f"{n}_med"] = float(r[v].norm(dim=-1).median())
+            o[f"{n}_excl"] = float((~v).float().mean())
+            if n == "test":
+                rg, vg = sc.residual(d, rays, cam, sb, "ug")
+                o["true_med"] = float(rg[vg].norm(dim=-1).median())
+        s = (sc.gd[sc.valid] / d[sc.valid]).median()
+        e = (d * s - sc.gd).abs() / sc.gd.clamp_min(1e-6)
+        con, unc = sc.valid & (sc.nsrc > 0), sc.valid & (sc.nsrc == 0)
+        k, R, c = cam
+        rel = lambda X: torch.einsum("aji,bjk->abik", X, X)
+        Em = torch.einsum("abji,abjk->abik", rel(R), rel(sc.c2w[:, :3, :3]))
+        ang = torch.rad2deg(torch.acos(((Em.diagonal(dim1=2, dim2=3).sum(-1) - 1) / 2).clamp(-1, 1)))
+        o.update(absrel=float(e[sc.valid].mean()), absrel_con=float(e[con].mean()), absrel_unc=float(e[unc].mean()),
+                 ate=float(sim3_ate(c, sc.c2w[:, :3, 3])), rot=float(ang[~torch.eye(S, device=DEV).bool()].mean()),
+                 fit_err=fe, fx=float(k[0]), front_min=float(front.min()), znorm=float(x.norm(dim=-1).mean()))
+        return o
+
+    res = {}
+    for mode in a.modes:
+        torch.manual_seed(0)
+        x, rope, (B, S_, _, _) = P.init_state(images)
+        x = x.float(); ts = torch.linspace(0, 1, a.K).tolist()
+        log, maps, t0 = [], {}, time.time()
+        checked = False
+        for k in range(1, a.K + 1):
+            with torch.no_grad():
+                x = P.m._interval_step(x, ts[k - 1], ts[k] if k < a.K else 1.0, rope, B, S_).float()
+                d, rays = decode(x, rope)
+            rec = dict(step=k, before=snapshot(x, d, rays))
+            if k in a.save_maps and mode in ("roma", "none"):
+                maps[f"before_{k}_depth"] = d.half().cpu().numpy(); maps[f"before_{k}_rays"] = rays.half().cpu().numpy()
+            if mode != "none" and k >= a.start:
+                info = []
+                obs = "ug" if mode == "gtm" else "u"
+                for it in range(a.inner):
+                    cam = cameras(rays)[0]
+                    sb = sc.train[torch.randint(len(sc.train), (a.batch,), device=DEV)]
+                    E0, nex0, g = grad_tokens(x, rope, d, rays, cam, sb, obs)
+                    gn = float(g.norm()); zn = float(x.norm())
+                    if not checked and mode != "random":
+                        rec["grad_check"] = grad_check(x, rope, cam, sb, obs, g); checked = True
+                        print(f"[{mode}] gradient check step {k}: " + " | ".join(
+                            f"{n} fd {v['fd']:.4g} analytic {v['analytic']:.4g}" for n, v in rec["grad_check"].items()), flush=True)
+                    if mode == "random":
+                        g = torch.randn_like(g); gn_r = float(g.norm())
+                        x = x - a.eta_random * zn * g / gn_r
+                        with torch.no_grad():
+                            d, rays = decode(x, rope)
+                        info.append(dict(E0=E0, E1=float("nan"), excl0=nex0, excl1=-1, eta=a.eta_random, tries=1, gnorm=gn)); continue
+                    eta, acc = a.eta, False
+                    for tr in range(a.tries):
+                        xt = x - eta * zn * g / max(gn, 1e-12)
+                        with torch.no_grad():
+                            dt, rt = decode(xt, rope)
+                            E1, nex1 = sc.energy(dt, rt, cam, sb, obs); E1 = float(E1)
+                        if E1 < E0 and nex1 <= nex0:
+                            acc = True; break
+                        eta *= 0.5
+                    info.append(dict(E0=E0, E1=E1, excl0=nex0, excl1=nex1, eta=eta if acc else 0.0, tries=tr + 1, gnorm=gn))
+                    if acc:
+                        x, d, rays = xt, dt, rt
+                    else:
+                        break
+                rec["inner"] = info
+                rec["after"] = snapshot(x, d, rays)
+                if k in a.save_maps and mode == "roma":
+                    maps[f"after_{k}_depth"] = d.half().cpu().numpy(); maps[f"after_{k}_rays"] = rays.half().cpu().numpy()
+            log.append(rec)
+            b = rec["before"]; af = rec.get("after")
+            f = lambda m: (f"E {m['train_E']:.2f} res {m['train_med']:.2f}/{m['test_med']:.2f} true {m['true_med']:.2f} excl {m['train_excl']:.1e} "
+                           f"AbsRel {m['absrel']:.4f} ({m['absrel_con']:.4f}/{m['absrel_unc']:.4f}) ATE {m['ate']:.4f} rot {m['rot']:.3f}")
+            msg = f"[{mode}] step {k:2d} before: {f(b)}"
+            if af:
+                msg += f" | after: {f(af)} | eta {['%.4f' % i['eta'] for i in rec['inner']]}"
+            print(msg + f" ({time.time() - t0:.0f}s)", flush=True)
+        res[mode] = log
+        if maps:
+            np.savez(f"{out}/maps_{mode}.npz", **maps)
+        json.dump(dict(args=vars(a), res=res), open(f"{out}/log.json", "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()
