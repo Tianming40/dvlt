@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=50)
     ap.add_argument("--snap-every", type=int, default=1000)
     ap.add_argument("--no-diff", action="store_true", help="call z ← B(z + e) instead of z + B(z + e) − B(z)")
+    ap.add_argument("--detach-calls", action="store_true",
+                    help="window calls each with grad but NO BPTT: every call starts from the detached state of the previous call")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -97,7 +99,7 @@ def main():
     params = [p for g in groups for p in g["params"]]
     print(f"v11 | model B {sum(p.numel() for p in groups[0]['params']) / 1e6:.2f}M lr {a.lr_block:.0e} + gates "
           f"{sum(p.numel() for p in groups[1]['params'])} lr {a.lr_gates:.0e} + embed {loop.embed.weight.numel() / 1e6:.2f}M lr "
-          f"{a.lr_embed:.0e} | A steps {a.k_start} | n0 {a.n0} | window {a.win} γ {a.gamma} | C scales {a.c_scale} | {'NO-DIFF z ← B(z+e)' if a.no_diff else 'diff z + B(z+e) − B(z)'} | dense GT matches "
+          f"{a.lr_embed:.0e} | A steps {a.k_start} | n0 {a.n0} | window {a.win} γ {a.gamma} | C scales {a.c_scale} | {'NO-DIFF z ← B(z+e)' if a.no_diff else 'diff z + B(z+e) − B(z)'} | {'DETACHED calls (no BPTT)' if a.detach_calls else 'BPTT window'} | dense GT matches "
           f"stride {a.stride} σ {a.noise}px max {a.max_matches} | loss = DVLT MultiTaskLoss (pmap/depth/ray/cam on DLT cams)", flush=True)
 
     opt = torch.optim.AdamW(groups)
@@ -166,7 +168,8 @@ def main():
             Cm, info = cmap(d, rays, mt, a)
             cinfo.append(info)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                x_new = checkpoint(call_fn, x, Cm, rope, S, use_reentrant=False).float()
+                x_in = x.detach() if a.detach_calls else x                 # --detach-calls: one-step supervision per call
+                x_new = checkpoint(call_fn, x_in, Cm, rope, S, use_reentrant=False).float()
             dz = float((x_new - x).detach()[:, pstart:].pow(2).mean().sqrt() / x.detach()[:, pstart:].pow(2).mean().sqrt())
             x = x_new
             lj, d, rays, parts = checkpoint(loss_fn, x, rope, H, W, batch, use_reentrant=False)
